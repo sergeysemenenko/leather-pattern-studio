@@ -6,10 +6,25 @@ let faces=[], yaw=.42,pitch=.24,last;
 function bounds(p){return [0,1].map(k=>[Math.min(...p.map(v=>v[k])),Math.max(...p.map(v=>v[k]))])}
 function normalize(p){const b=bounds(p);return p.map(v=>v.map((x,k)=>(x-b[k][0])/(b[k][1]-b[k][0])-.5))}
 shape=normalize(shape);
+let pending=false, loadId=0, partsFromChat=[];
+const task='Рассмотри приложенную фотографию кожаного изделия. Назови видимые детали и отдельно допущения по скрытым частям. Верни JSON без Markdown вида {"parts":[{"name":"Перед","points":[[0,0],[1,0],[1,1],[0,1]]}]}. Для каждой детали предложи приблизительный плоский контур для бумажного макета. Точки в порядке обхода без повторения первой, координаты от 0 до 1, одинаковый масштаб по X и Y внутри детали. Используй простые выпуклые контуры. Размеры мастер задаст отдельно.';
+el('task').value=task;
+el('copyTask').onclick=async()=>{try{await navigator.clipboard.writeText(task);el('copyTask').textContent='Скопировано'}catch{el('task').select()}};
+function applyPart(){const p=partsFromChat[el('piece').selectedIndex];shape=normalize(p.points);const b=bounds(p.points);el('h').value=Math.min(2000,Math.max(10,Math.round(num('w')*(b[1][1]-b[1][0])/(b[0][1]-b[0][0]))));el('mode').value='flat';pending=false;update()}
+el('piece').onchange=applyPart;
+el('importParts').onclick=()=>{try{
+ const {parts}=JSON.parse(el('answer').value.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/g,''));
+ if(!Array.isArray(parts)||!parts.length||parts.length>80)throw Error();
+ for(const p of parts){if(typeof p.name!=='string'||!Array.isArray(p.points)||p.points.length<3||p.points.length>512||p.points.some(v=>!Array.isArray(v)||v.length!==2||v.some(x=>!Number.isFinite(x)||x<0||x>1))||bounds(p.points).some(([a,b])=>b-a<.001))throw Error();
+ const center=p.points.reduce((a,v)=>a.map((x,k)=>x+v[k]/p.points.length),[0,0]);
+ const radial=circle.map(a=>{let reach=0;const dx=Math.cos(a),dy=Math.sin(a);p.points.forEach((v,i)=>{const q=p.points[(i+1)%p.points.length],ex=q[0]-v[0],ey=q[1]-v[1],den=dx*ey-dy*ex;if(Math.abs(den)<1e-10)return;const x=v[0]-center[0],y=v[1]-center[1],t=(x*ey-y*ex)/den,k=(x*dy-y*dx)/den;if(k>=0&&k<=1)reach=Math.max(reach,t)});if(reach<=0)throw Error();return [dx*reach,dy*reach]});p.points=radial}
+ partsFromChat=parts;el('piece').replaceChildren(...parts.map(p=>new Option(p.name)));el('pieceLabel').hidden=false;el('accept').hidden=true;applyPart();el('msg').textContent='Выберите деталь и задайте её реальные размеры. Контуры из чата — гипотеза для примерки.';
+ }catch{el('msg').textContent='Проверьте JSON с именами и простыми контурами деталей.'}};
+el('accept').onclick=()=>{pending=false;el('accept').hidden=true;el('mode').value='flat';el('msg').textContent='Контур принят. Укажите реальные размеры.';update()};
 el('file').onchange=async()=>{
  const file=el('file').files[0];if(!file)return;
- const url=URL.createObjectURL(file),img=new Image();img.src=url;
- try{await img.decode();const c=document.createElement('canvas'),s=220/Math.max(img.width,img.height);
+ const ticket=++loadId;pending=true;el('review').hidden=false;el('accept').hidden=true;el('complex').open=false;el('answer').value='';el('pieceLabel').hidden=true;el('photo').hidden=true;el('msg').textContent='Оценка контура на устройстве…';update();const url=URL.createObjectURL(file),img=new Image();img.src=url;
+ try{await img.decode();if(ticket!==loadId)return;const c=document.createElement('canvas'),s=220/Math.max(img.width,img.height);
  c.width=Math.max(2,Math.round(img.width*s));c.height=Math.max(2,Math.round(img.height*s));
  const ctx=c.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(img,0,0,c.width,c.height);
  const data=ctx.getImageData(0,0,c.width,c.height).data;
@@ -22,8 +37,8 @@ el('file').onchange=async()=>{
  const pts=circle.map(a=>{let end=0;for(let r=1;r<320;r++){const x=Math.round(cx+r*Math.cos(a)),y=Math.round(cy+r*Math.sin(a));if(x<0||y<0||x>=c.width||y>=c.height)break;if(mask[y*c.width+x])end=r}return [cx+end*Math.cos(a),cy+end*Math.sin(a)]});
  const b=bounds(pts);if(b.some(([l,r])=>r-l<5))throw Error('Слишком узкий контур.');
  shape=normalize(pts);el('h').value=Math.min(2000,Math.max(10,Math.round(num('w')*(b[1][1]-b[1][0])/(b[0][1]-b[0][0]))));
- const thumb=el('photo');thumb.src=c.toDataURL();thumb.hidden=false;el('msg').textContent='Контур оценён по силуэту. Проверьте его на развёртке и введите реальную ширину и высоту.';update();
- }catch(e){el('msg').textContent=e.message||'Не удалось прочитать фото.'}finally{URL.revokeObjectURL(url)}
+ const fill=count/(c.width*c.height);let edges=0;for(let i=c.width;i<mask.length;i++){if(mask[i]&&mask[i-1]&&Math.abs(data[i*4]-data[(i-1)*4])>30)edges++}const uncertain=edges/count>.035||!mask[Math.round(cy)*c.width+Math.round(cx)]||fill<.07;ctx.strokeStyle='#00dd9a';ctx.lineWidth=2;ctx.beginPath();pts.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.closePath();ctx.stroke();el('accept').hidden=false;el('complex').open=uncertain;const thumb=el('photo');thumb.src=c.toDataURL();thumb.hidden=false;el('msg').textContent=uncertain?'Контур неоднозначен. Для изделия из нескольких частей доступен разбор в чате.':'Зелёная линия показывает предполагаемый край. Это одна плоская деталь?';update();
+ }catch(e){if(ticket!==loadId)return;el('complex').open=true;el('msg').textContent=e.message||'Не удалось прочитать фото.'}finally{URL.revokeObjectURL(url)}
 };
 function save(name,body,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([body],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)}
 const rect=(w,h)=>[[-w/2,-h/2],[w/2,-h/2],[w/2,h/2],[-w/2,h/2]];
@@ -31,12 +46,12 @@ function inside(p,poly){let ok=false;for(let i=0,j=poly.length-1;i<poly.length;j
 function update(){
  const bag=el('mode').value==='bag',zip=bag&&el('zip').checked;
  el('zipLabel').hidden=!bag;el('zipSize').hidden=!zip;el('depthLabel').hidden=!bag;el('bendLabel').hidden=bag;
- const fields=['w','h','bw','bh',bag?'d':'bend',...(zip?['zl']:[])];
+ el('bendLabel').hidden=el('mode').value!=='shell';if(pending){faces=[];el('flat').replaceChildren();el('obj').disabled=true;el('fit').textContent='Сначала подтвердите контур или загрузите разбор.';draw();return}const fields=['w','h','bw','bh',bag?'d':'bend',...(zip?['zl']:[])];
  el('flat').replaceChildren();faces=[];el('obj').disabled=true;
  if(fields.some(id=>!el(id).value||!el(id).validity.valid)){el('fit').textContent='Проверьте диапазоны размеров.';draw();return}
  const W=num('w'),H=num('h'),D=num('d'),p=shape.map(([x,y])=>[x*W,y*H]),parts=[];
  const angle=num('bend')*Math.PI/180,R=W/angle;
- const map=([x,y],z)=>bag?[x,y,z]:[R*Math.sin(x/R),y,R*(Math.cos(x/R)-1)];
+ const map=([x,y],z)=>bag?[x,y,z]:el('mode').value==='flat'?[x,y,0]:[R*Math.sin(x/R),y,R*(Math.cos(x/R)-1)];
  const face=(vertices,shade)=>faces.push({vertices,shade});
  const slot=zip?rect(num('zl'),6).map(([x,y])=>[x,y-H*.15]):[];
  if(zip&&slot.some((v,i)=>Array.from({length:51},(_,j)=>v.map((x,k)=>x+(slot[(i+1)%4][k]-x)*j/50)).some(q=>!inside(q,p)))){el('fit').textContent='Прорезь выходит за контур. Уменьшите длину молнии.';draw();return}
